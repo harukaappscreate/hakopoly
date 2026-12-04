@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>hakopoly — HTML 1 枚で配れる 3D &amp; GLB レトロゲームエンジン</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100%;background:#090b12;color:#e5ebf5;font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;overflow-x:hidden}
+main{max-width:860px;margin:0 auto;padding:20px 14px;display:flex;flex-direction:column;gap:16px}
+header{background:#131726;border:1px solid #28334e;border-radius:12px;padding:16px}
+h1{margin:0 0 6px;font-size:22px;color:#8ae0ff}
+.sub{margin:0;color:#b4c2d8;line-height:1.55;font-size:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.card{background:#131726;border:1px solid #28334e;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px}
+.card h2{margin:0;font-size:16px;color:#fee761}
+.card p{margin:0;color:#b4c2d8;font-size:13px;line-height:1.5}
+.btn{display:inline-block;margin-top:auto;padding:9px 14px;border-radius:8px;background:#29549c;color:#fff;text-decoration:none;font-weight:700;text-align:center;font-size:13px}
+.btn:hover{background:#3b7dd8}
+.note{background:#111522;border:1px solid #232d45;border-radius:10px;padding:12px 14px;font-size:13px;color:#9fb8ab;line-height:1.6}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>hakopoly</h1>
+    <p class="sub">HTML 1 枚でスマホでもパソコンでも動く、超軽量 JavaScript 3D &amp; GLB レトロゲームエンジン（エンジン本体 64 KB 未満・外部通信ゼロ）。</p>
+  </header>
+
+  <section class="grid">
+    <article class="card">
+      <h2>STAR DRIFT（3D アクション）</h2>
+      <p>GLB 宇宙船を操作してリングをくぐりクリスタルを集める 3D ランナー。WASD／矢印／Space／タッチ対応。<code>.glb</code> をドロップして自機差し替えもできます。</p>
+      <a class="btn" href="dist/star_drift.html">HTML 1 枚版を開く</a>
+    </article>
+
+    <article class="card">
+      <h2>HAKO SHIFT（3D パズル）</h2>
+      <p>GLB ロボットとブロックでゴールを目指す全 5 面の 3D 島パズル。Q/E（または B ボタン）でカメラ回転、Z（A ボタン）で一手戻し、<code>.glb</code> ドロップ対応。</p>
+      <a class="btn" href="dist/hako_shift.html">HTML 1 枚版を開く</a>
+    </article>
+  </section>
+
+  <section class="note">
+    <div><strong>特徴:</strong> 320×180・64 色レトロパレット＋4×4 Bayer ディザ・GLB 2.0 読込・自作 <code>haruka_apps</code> 日本語ドットフォント・Pyxel 互換 4ch MML（事前合成 <code>AudioBuffer</code> で描画が重くても音切れなし）。</div>
+    <div><strong>単体ファイル:</strong> <code>dist/star_drift.html</code> と <code>dist/hako_shift.html</code> はそのまま 1 枚で配布できます（<code>file://</code> 動作可）。</div>
+    <div><strong>ライセンス:</strong> MIT（Copyright (c) 2026 haruka_apps）。音の処理は Pyxel 3.0.5（MIT、Takashi Kitao）から移しています。Pyxel の公式のエンジンではありません。</div>
+  </section>
+</main>
+</body>
+</html>
