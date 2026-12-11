@@ -3,7 +3,7 @@
 HTML 1 枚で配れる、小さな 3D レトロゲームエンジンです。JavaScript で書きます。インストールは要りません。
 
 - 画面は 320×180、64 色。網目（ディザ）で色を混ぜる、昔のゲーム機のような見た目になります
-- 3D モデル（GLB 2.0）を読み込めます
+- 3D モデル（GLB 2.0）を読み込めます。貼った絵・光る色・透明・部品の動き（アニメーション）もそのまま使えます
 - 音は Pyxel と同じ書き方（MML）で、Pyxel と同じ音が鳴ります。描画が重くなっても音は途切れません
 - かな・カタカナのドットフォントと、スマホ用のタッチパッドが最初から入っています
 - できたゲームは、外部と通信しない HTML 1 枚になります。ダブルクリックで開くだけで動きます
@@ -74,11 +74,26 @@ HakoPoly.run({
 });
 ```
 
-サンプルの作り方は `samples/` にあります。ゲームを直したら、次のコマンドで HTML 1 枚を作り直します（Node.js が要ります）。
+### 自分のゲームを HTML 1 枚にする
+
+フォルダを 1 つ作り、`game.js` と、使う GLB を入れた `assets` フォルダを置きます。
+
+```
+my_game/
+  game.js
+  assets/
+    chest.glb
+```
+
+次のコマンドで、HTML 1 枚ができます（Node.js が要ります）。
 
 ```sh
-node scripts/build_single_html.mjs
+node scripts/build_single_html.mjs my_game --title "MY GAME"
 ```
+
+`my_game/my_game.html` ができます。名前を変えるときは `--out 名前.html` を付けます。`assets` の GLB は HTML の中に入り、`game.js` から `globalThis.__HAKOPOLY_ASSETS__["chest.glb"]` で読めます（`tp.loadGlb()` に渡します）。
+
+何も付けずに `node scripts/build_single_html.mjs` とすると、サンプル 2 本（`samples/`）を `dist/` に作り直します。
 
 ### 使える命令（`tp`）
 
@@ -87,9 +102,10 @@ node scripts/build_single_html.mjs
 | 画面を消す | `tp.cls(色)` | 0〜63 の色で塗る |
 | カメラ | `tp.cam([ex,ey,ez], [tx,ty,tz], [0,1,0], fov)` | 見る場所・見る先・画角（ふつうは 58°） |
 | 光 / 霧 | `tp.light(dx,dy,dz, amb)` / `tp.fog(c, near, far)` | 光の向きと明るさ、遠くを霧で隠す |
-| GLB を読む | `const m = tp.loadGlb(base64OrBytes)` | GLB 2.0 の形と色、貼った絵 |
+| GLB を読む | `const m = tp.loadGlb(base64OrBytes)` | GLB 2.0 の形と色、貼った絵、光る色、透明、部品の動き。`m.anims` に動きの一覧、`m.ready` は絵の準備ができたら終わる Promise |
 | 基本の形 | `tp.box(sx,sy,sz,c)` / `tp.sphere(r,10,7,c)` / `tp.plane(w,d,c1,c2)` | 箱・球・床 |
-| 3D で描く | `tp.mesh(m, { pos:[x,y,z], rot:[rx,ry,rz], scale:1, color, unlit, wireframe, doubleSided })` | 形を置いて描く |
+| 3D で描く | `tp.mesh(m, { pos:[x,y,z], rot:[rx,ry,rz], scale:1, color, unlit, wireframe, doubleSided })` | 形を置いて描く。画面の外の形は描かずに飛ばす |
+| 動かして描く | `tp.mesh(m, { anim: "open", time: t, loop: false })` | GLB の動き（名前か番号）を `t` 秒の姿で描く。ふつうはくり返し、`loop: false` で最後の姿で止まる |
 | 3D の線 / 点 | `tp.line3(a, b, c)` / `tp.dot3(p, r, c)` | |
 | 2D の図形 | `tp.rect(x,y,w,h,c)` / `tp.rectb(...)` / `tp.line(...)` / `tp.circ(...)` | スコアなどの表示に |
 | 文字 | `tp.text(x, y, "スコア 100", 10)` | かな・カタカナは 8×8、英数字は 6×6 |
@@ -108,7 +124,11 @@ node scripts/build_single_html.mjs
 - **漢字は表示できません。** フォントは英数字・記号 95 字と、ひらがな・カタカナ・記号 269 字です。入っていない字は □ になります。AI に頼むときは「文字はかなと英数字で」と伝えてください
 - **曲は、鳴らす前に全部作ります。** 作っている間（2 分の曲で約 0.4 秒）はゲームが止まります。長い曲は `init` で `tp.prepareBgm()` を呼んで、先に作っておいてください
 - BGM は、いちばん長いチャンネルの長さでくり返します
-- GLB のボーン・アニメーションは動きません（形と色、貼った絵だけ）。貼った絵は 96 ドット以下に縮めて、64 色にします
+- GLB の動きは、部品ごとの位置・回転・大きさだけです。ボーン（スキン）や形の変形（モーフ）は動きません
+- 貼った絵は 64 色にします。長い辺が 512 ドットより大きい絵は 512 ドットに縮めます（ぼかさずに縮めます）
+- 半透明は色を混ぜずに、網目で透かします。「切り抜き」（MASK）は透明なところを描きません
+- 光る色（emissive）を持つ部品は、光や影に関係なく元の色で描きます
+- 絵の準備ができるまで（ふつうは 0.1 秒以内）、絵を貼った部品は描きません。`m.ready` を待つと確実です
 - 1 枚にまとめた HTML の先頭には、ライセンスの表示がコメントで入ります。配るときは消さないでください
 
 ## Pyxel Cube との関係
@@ -119,10 +139,12 @@ hakopoly は、「JavaScript で書いて、HTML 1 枚で配りたい」とき�
 
 ## 確かめたこと
 
-- エンジン本体は 61,298 バイト（64 KB 以下）。サンプルの HTML は 1 本 128 KB 以下で、外部への通信はなし
+- エンジン本体は 65,188 バイト（64 KB = 65,536 バイト以下）。サンプルの HTML は 1 本 129 KB 以下で、外部への通信はなし
 - サンプルの曲と効果音 4 つを、Pyxel 3.0.5 の `Sound.save()` / `Music.save()` で書き出した音と比べて、長さが同じ、音量の差が 0.03〜0.34 dB
 - 1 コマ 40 ミリ秒の重さで描いても、音の途切れが 0
-- パソコンの Chrome（Linux）で、CPU を 4 倍遅くしても 1 コマの描画は真ん中で 1.7〜2.7 ミリ秒（2 回測った範囲）
+- パソコンの Chrome（Linux）で、CPU を 4 倍遅くしても 1 コマの描画は真ん中で 2.6〜3.4 ミリ秒（2 回測った範囲）
+- hakobench で作った宝箱の GLB（`verify/assets/test_chest.glb`）で、ふたが開く・回る動き、光る宝石、半透明の窓、切り抜きの格子、貼った絵の光と霧を確かめたこと。絵は 1 枚につき 1 回だけ読み込むこと（Chrome）
+- カメラの後ろに置いた形は何も描かないこと。色だけの形の見た目は前と同じこと（サンプルの GLB 6 個と基本の形を、いろいろな向き・霧ありで描いて 1 ドットずつ比べた）
 - HAKO SHIFT の全 5 面がクリアできること（最短 3 / 8 / 12 / 14 / 17 手）
 - 幅 1400 / 1024 / 390（スマホ幅）で表示が崩れないこと、HTML を直接開いても動くこと
 
@@ -149,7 +171,9 @@ node verify/verify_chrome.cjs
 hakopoly is a tiny retro 3D game engine for the browser. You write games in JavaScript, and each game becomes a single HTML file that makes no network requests.
 
 - 320×180 screen, 64 colors with ordered (Bayer) dithering, software Z-buffer.
-- Loads GLB 2.0 models (shape, colors and textures; no skinning or animation).
+- Loads GLB 2.0 models: shape, colors, textures (lit and fogged like plain colors), emissive, BLEND (screen-door dither) and MASK, doubleSided, and node translation / rotation / scale animations (`tp.mesh(m, { anim: "open", time: t, loop: false })`). No skinning or morph targets. Textures keep up to 512 px on the longer side (nearest sampling) and are decoded once per image.
+- Meshes and parts outside the view are skipped.
+- Build your own game into one HTML file: put `game.js` and `assets/*.glb` in a folder, then run `node scripts/build_single_html.mjs my_game --title "MY GAME"` (optional `--out file.html`). GLB files are available as `globalThis.__HAKOPOLY_ASSETS__["name.glb"]`.
 - Sound uses Pyxel MML and matches Pyxel 3.0.5's output. Music and effects are rendered ahead of time and played by the browser's audio thread, so they keep playing even when a frame takes 40 ms.
 - Built-in Japanese kana / ASCII bitmap font and a touch gamepad for phones.
 - Two original sample games: STAR DRIFT (3D action) and HAKO SHIFT (3D puzzle, 5 stages). Play them at https://harukaappscreate.github.io/hakopoly/

@@ -160,6 +160,40 @@ async function main() {
     assert.ok(nonZeroPx > 50, `${rel} rendered too few pixels: ${nonZeroPx}`);
   }
 
+  // hakobench GLB (verify/assets/test_chest.json -> test_chest.glb): parts, node tree, part animation,
+  // material flags (emissive / BLEND / MASK + doubleSided), and off-screen culling
+  {
+    const chest = parseGlb(readFileSync(path.join(ROOT, "verify/assets/test_chest.glb")));
+    const byName = (n) => chest.parts.find((p) => chest.nodes[p.node].name === n);
+    assert.deepEqual(chest.anims.map((a) => a.name), ["spin", "open"], "test_chest animations");
+    assert.equal(chest.nodes[byName("lidbox").node].parent, chest.nodes.findIndex((n) => n.name === "lid"), "lid hierarchy");
+    assert.ok(byName("gem").glow && !byName("body").glow, "emissive -> glow");
+    assert.ok(byName("window").doubleSided && byName("grille").doubleSided && !byName("body").doubleSided, "doubleSided");
+    const shot = (opts, eye = [1.6, 1.3, -2.2]) => {
+      renderer.cls(1);
+      renderer.setCamera(eye, [0, 0.4, 0]);
+      renderer.drawMesh(chest, opts);
+      return Uint8Array.from(renderer.fb);
+    };
+    const diff = (a, b) => a.reduce((n, v, i) => n + (v !== b[i] ? 1 : 0), 0);
+    const rest = shot({});
+    assert.equal(diff(rest, shot({ anim: "open", time: 0 })), 0, "open at time 0 = rest pose");
+    const opened = shot({ anim: "open", time: 1, loop: false });
+    assert.ok(diff(rest, opened) > 500, "open animation moves the lid");
+    assert.equal(diff(opened, shot({ anim: 1, time: 9, loop: false })), 0, "loop:false holds the last pose; anim by index");
+    assert.ok(diff(rest, shot({ anim: "spin", time: 0.5 })) > 500, "spin animation turns the chest");
+    assert.equal(diff(rest, shot({ anim: "spin", time: 2 })), 0, "spin loops");
+    renderer.setLight(0, -1, 0, 0.05);
+    const gemCol = byName("gem").cols[0];
+    assert.ok(shot({}).filter((v) => v === gemCol).length > 30, "glowing gem keeps its color in the dark");
+    renderer.setLight(0.4, -0.8, 0.3);
+    renderer.setCamera([0, 0, 0], [0, 0, -5]);
+    renderer.cls(1);
+    for (let i = 0; i < 50; i++) renderer.drawMesh(chest, { pos: [0, 0, 5 + i] }); // all behind the camera
+    assert.ok(renderer.fb.every((v) => v === 1), "meshes behind the camera draw nothing");
+    console.log("HAKOBENCH_GLB_OK", JSON.stringify({ parts: chest.parts.length, nodes: chest.nodes.length, anims: chest.anims.length, openDiffPx: diff(rest, opened) }));
+  }
+
   // Test haruka_apps 6x6 and 8x8 Japanese text rendering
   renderer.cls(0);
   renderer.text(4, 4, "ABC 123", 10);

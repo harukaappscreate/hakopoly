@@ -1,10 +1,12 @@
 import { BAYER4, SHADE_LEVELS, palABGR, shadeA, shadeB, shadeMix } from "./palette.js";
 import { drawText, measureTextWidth } from "./font.js";
+import { mulInto, mulMat4, nodeMatrix } from "./glb.js";
 
 export const SCREEN_W = 320;
 export const SCREEN_H = 180;
 const NEAR_Z = 0.25;
 const FAR_Z = 180;
+
 
 export class Renderer {
   constructor() {
@@ -27,11 +29,18 @@ export class Renderer {
     this._vy = new Float32Array(this._vCap);
     this._vz = new Float32Array(this._vCap);
     this._vShade = new Float32Array(this._vCap);
+    this._noUv = new Float32Array(this._vCap * 2);
 
     // Clipping buffer: 4 vertices max after 1-plane clip, each [vx, vy, vz, shade, u, v]
     this._clip = new Float32Array(6 * 6);
     this._modelMat = new Float32Array(16);
     this._mvp = new Float32Array(16);
+    this._partMat = new Float32Array(16);
+    // per-triangle extras read by _rasterTri: shade level for pictures (-1 = picture as is),
+    // fog dither 0..16 for pictures, screen-door coverage 0..16 (16 = solid)
+    this._lv = -1;
+    this._fogMix = 0;
+    this._cover = 16;
     this.setCamera([0, 2, 6], [0, 0, 0], [0, 1, 0], 58);
   }
 
@@ -42,6 +51,7 @@ export class Renderer {
     this._vy = new Float32Array(this._vCap);
     this._vz = new Float32Array(this._vCap);
     this._vShade = new Float32Array(this._vCap);
+    this._noUv = new Float32Array(this._vCap * 2); // zeros for parts without UVs
   }
 
   cls(color = 0) {
@@ -97,31 +107,20 @@ export class Renderer {
   _buildModelMat(pos, rot, scale) {
     const px = pos?.[0] || 0, py = pos?.[1] || 0, pz = pos?.[2] || 0;
     const rx = rot?.[0] || 0, ry = rot?.[1] || 0, rz = rot?.[2] || 0;
-    let sx = 1, sy = 1, sz = 1;
-    if (typeof scale === "number") { sx = sy = sz = scale; }
-    else if (scale) { sx = scale[0] ?? 1; sy = scale[1] ?? 1; sz = scale[2] ?? 1; }
-
+    const sx = typeof scale == "number" ? scale : scale?.[0] ?? 1;
+    const sy = typeof scale == "number" ? scale : scale?.[1] ?? 1;
+    const sz = typeof scale == "number" ? scale : scale?.[2] ?? 1;
     const cx = Math.cos(rx), sxr = Math.sin(rx);
     const cy = Math.cos(ry), syr = Math.sin(ry);
     const cz = Math.cos(rz), szr = Math.sin(rz);
-
     const m = this._modelMat;
-    m[0] = (cy * cz + syr * sxr * szr) * sx;
-    m[1] = (cx * szr) * sx;
-    m[2] = (-syr * cz + cy * sxr * szr) * sx;
-    m[3] = 0;
-
-    m[4] = (-cy * szr + syr * sxr * cz) * sy;
-    m[5] = (cx * cz) * sy;
-    m[6] = (syr * szr + cy * sxr * cz) * sy;
-    m[7] = 0;
-
-    m[8]  = (syr * cx) * sz;
-    m[9]  = (-sxr) * sz;
-    m[10] = (cy * cx) * sz;
-    m[11] = 0;
-
-    m[12] = px; m[13] = py; m[14] = pz; m[15] = 1;
+    m.set([
+      (cy * cz + syr * sxr * szr) * sx, cx * szr * sx, (-syr * cz + cy * sxr * szr) * sx, 0,
+      (-cy * szr + syr * sxr * cz) * sy, cx * cz * sy, (syr * szr + cy * sxr * cz) * sy, 0,
+      syr * cx * sz, -sxr * sz, cy * cx * sz, 0,
+      px, py, pz, 1,
+    ]);
+    return m;
   }
 
   _rasterTri(
@@ -212,7 +211,21 @@ export class Renderer {
       const startOff = xs + 0.5 - lx;
       let iz = liz + startOff * diz;
 
-      if (!hasTex) {
+      if (!hasTex && this._cover < 16) {
+        // see-through (BLEND) colour: screen-door dither
+        const cov = this._cover;
+        for (let x = xs; x <= xe; x++) {
+          const p = rowOff + x;
+          if (iz > izb[p]) {
+            const bay = BAYER4[bayerRow | (x & 3)];
+            if (bay < cov) {
+              izb[p] = iz;
+              fb[p] = dither && bay < mix ? colB : colA;
+            }
+          }
+          iz += diz;
+        }
+      } else if (!hasTex) {
         if (!dither || mix === 0) {
           for (let x = xs; x <= xe; x++) {
             const p = rowOff + x;
@@ -240,13 +253,29 @@ export class Renderer {
         const dv = (rv - lv) * invSpan;
         let u = lu + startOff * du;
         let v = lv + startOff * dv;
+        const shadeLv = this._lv, fogMix = this._fogMix, fogC = this.fogColor;
+        const cov = this._cover, tcov = tex.cover;
         for (let x = xs; x <= xe; x++) {
           const p = rowOff + x;
           if (iz > izb[p]) {
-            izb[p] = iz;
             const tx = ((Math.floor(u * tw) % tw) + tw) % tw;
             const ty = ((Math.floor(v * th) % th) + th) % th;
-            fb[p] = td[ty * tw + tx];
+            const ti = ty * tw + tx;
+            const t = td[ti];
+            const bay = BAYER4[bayerRow | (x & 3)];
+            if (t !== 255 && bay < cov && (!tcov || bay < tcov[ti])) {
+              izb[p] = iz;
+              let c = t;
+              if (fogMix >= 16) c = fogC;
+              else {
+                if (shadeLv >= 0) {
+                  const si = t * SHADE_LEVELS + shadeLv;
+                  c = bay < shadeMix[si] ? shadeB[si] : shadeA[si];
+                }
+                if (bay < fogMix) c = fogC;
+              }
+              fb[p] = c;
+            }
           }
           iz += diz; u += du; v += dv;
         }
@@ -254,57 +283,51 @@ export class Renderer {
     }
   }
 
+  // Projects one camera-space triangle (x, y, z, shade, u, v per corner), culls back faces, rasterizes.
+  _tri(x0, y0, z0, s0, u0, v0, x1, y1, z1, s1, u1, v1, x2, y2, z2, s2, u2, v2, color, dither, tex, wireframe, doubleSided) {
+    const hw = SCREEN_W * 0.5, hh = SCREEN_H * 0.5, px = this.projScaleX, py = this.projScaleY;
+    const iz0 = 1 / z0, iz1 = 1 / z1, iz2 = 1 / z2;
+    const sx0 = hw + x0 * iz0 * px, sy0 = hh - y0 * iz0 * py;
+    const sx1 = hw + x1 * iz1 * px, sy1 = hh - y1 * iz1 * py;
+    const sx2 = hw + x2 * iz2 * px, sy2 = hh - y2 * iz2 * py;
+    const area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
+    if (!doubleSided && area >= 0) return; // CCW front faces have area < 0 in Y-down screen space
+    if (Math.abs(area) < 0.05) return;
+    this._shadeAndRaster(
+      sx0, sy0, iz0, u0, v0,
+      sx1, sy1, iz1, u1, v1,
+      sx2, sy2, iz2, u2, v2,
+      color, (s0 + s1 + s2) / 3, (z0 + z1 + z2) / 3, dither, tex, wireframe
+    );
+  }
+
   _emitClippedTri(vx, vy, vz, vs, i0, i1, i2, uvs, color, dither, tex, wireframe, doubleSided) {
+    const U = uvs || this._noUv;
     // Sutherland-Hodgman against plane vz >= NEAR_Z
     const ins = this._clip;
-    const zArr = [vz[i0], vz[i1], vz[i2]];
-    const idxArr = [i0, i1, i2];
     let count = 0;
-
+    const put = (a, b, f) => {
+      const o = count++ * 6;
+      ins[o]     = vx[a] + (vx[b] - vx[a]) * f;
+      ins[o + 1] = vy[a] + (vy[b] - vy[a]) * f;
+      ins[o + 2] = f ? NEAR_Z : vz[a];
+      ins[o + 3] = vs[a] + (vs[b] - vs[a]) * f;
+      ins[o + 4] = U[a * 2] + (U[b * 2] - U[a * 2]) * f;
+      ins[o + 5] = U[a * 2 + 1] + (U[b * 2 + 1] - U[a * 2 + 1]) * f;
+    };
     for (let k = 0; k < 3; k++) {
-      const a = idxArr[k], b = idxArr[(k + 1) % 3];
-      const za = zArr[k], zb = zArr[(k + 1) % 3];
-      const aIn = za >= NEAR_Z, bIn = zb >= NEAR_Z;
-      const ua = uvs ? uvs[a * 2] : 0, va = uvs ? uvs[a * 2 + 1] : 0;
-      const ub = uvs ? uvs[b * 2] : 0, vb = uvs ? uvs[b * 2 + 1] : 0;
-      if (aIn) {
-        const o = count * 6;
-        ins[o] = vx[a]; ins[o + 1] = vy[a]; ins[o + 2] = za; ins[o + 3] = vs[a]; ins[o + 4] = ua; ins[o + 5] = va;
-        count += 1;
-      }
-      if (aIn !== bIn) {
-        const t = (NEAR_Z - za) / (zb - za);
-        const o = count * 6;
-        ins[o]     = vx[a] + (vx[b] - vx[a]) * t;
-        ins[o + 1] = vy[a] + (vy[b] - vy[a]) * t;
-        ins[o + 2] = NEAR_Z;
-        ins[o + 3] = vs[a] + (vs[b] - vs[a]) * t;
-        ins[o + 4] = ua + (ub - ua) * t;
-        ins[o + 5] = va + (vb - va) * t;
-        count += 1;
-      }
+      const a = k == 0 ? i0 : k == 1 ? i1 : i2, b = k == 0 ? i1 : k == 1 ? i2 : i0;
+      const za = vz[a], zb = vz[b], aIn = za >= NEAR_Z;
+      if (aIn) put(a, b, 0);
+      if (aIn !== zb >= NEAR_Z) put(a, b, (NEAR_Z - za) / (zb - za));
     }
-    if (count < 3) return;
-
-    const hw = SCREEN_W * 0.5, hh = SCREEN_H * 0.5;
-    const pxScale = this.projScaleX, pyScale = this.projScaleY;
     for (let k = 1; k + 1 < count; k++) {
-      const o0 = 0, o1 = k * 6, o2 = (k + 1) * 6;
-      const iz0 = 1 / ins[o0 + 2], iz1 = 1 / ins[o1 + 2], iz2 = 1 / ins[o2 + 2];
-      const sx0 = hw + ins[o0] * iz0 * pxScale, sy0 = hh - ins[o0 + 1] * iz0 * pyScale;
-      const sx1 = hw + ins[o1] * iz1 * pxScale, sy1 = hh - ins[o1 + 1] * iz1 * pyScale;
-      const sx2 = hw + ins[o2] * iz2 * pxScale, sy2 = hh - ins[o2 + 1] * iz2 * pyScale;
-      const area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
-      if (!doubleSided && area >= 0) continue;
-      if (Math.abs(area) < 0.05) continue;
-
-      const avgZ = (ins[o0 + 2] + ins[o1 + 2] + ins[o2 + 2]) / 3;
-      const shade = (ins[o0 + 3] + ins[o1 + 3] + ins[o2 + 3]) / 3;
-      this._shadeAndRaster(
-        sx0, sy0, iz0, ins[o0 + 4], ins[o0 + 5],
-        sx1, sy1, iz1, ins[o1 + 4], ins[o1 + 5],
-        sx2, sy2, iz2, ins[o2 + 4], ins[o2 + 5],
-        color, shade, avgZ, dither, tex, wireframe
+      const o = k * 6, q = o + 6;
+      this._tri(
+        ins[0], ins[1], ins[2], ins[3], ins[4], ins[5],
+        ins[o], ins[o + 1], ins[o + 2], ins[o + 3], ins[o + 4], ins[o + 5],
+        ins[q], ins[q + 1], ins[q + 2], ins[q + 3], ins[q + 4], ins[q + 5],
+        color, dither, tex, wireframe, doubleSided
       );
     }
   }
@@ -318,14 +341,19 @@ export class Renderer {
     const lv = Math.max(0, Math.min(SHADE_LEVELS - 1, Math.round(shade * (SHADE_LEVELS - 1))));
     const sIdx = (baseCol & 63) * SHADE_LEVELS + lv;
     let cA = shadeA[sIdx], cB = shadeB[sIdx], mix = shadeMix[sIdx];
+    // pictures get the same light and fog, per texel (unlit / glowing pictures stay as they are)
+    this._lv = this._rawTex ? -1 : lv;
+    this._fogMix = 0;
     if (avgZ > this.fogNear) {
       const f = Math.min(1, (avgZ - this.fogNear) / (this.fogFar - this.fogNear));
       if (f > 0.72) {
         cA = cB = this.fogColor;
         mix = 0;
+        this._fogMix = 16;
       } else if (f > 0.25) {
         cB = this.fogColor;
         mix = Math.round(f * 16);
+        this._fogMix = mix;
       }
     }
     this._rasterTri(
@@ -336,39 +364,89 @@ export class Renderer {
     );
   }
 
+  /** Pose matrices per node for `anim` at `time` (null = rest pose). */
+  _nodePose(mesh, o) {
+    const N = mesh.nodes, A = mesh.anims;
+    const an = o.anim == null || !A ? null : typeof o.anim == "number" ? A[o.anim] : A.find((a) => a.name == o.anim);
+    if (!N || !an) return null;
+    // working copy of every node's translation / rotation / scale
+    const L = N.map(({ g }) => ({ matrix: g.matrix, translation: [...(g.translation || [0, 0, 0])], rotation: [...(g.rotation || [0, 0, 0, 1])], scale: [...(g.scale || [1, 1, 1])] }));
+    let t = o.time || 0;
+    const d = an.duration;
+    if (d > 0) t = o.loop === false ? Math.min(Math.max(t, 0), d) : ((t % d) + d) % d;
+    for (const c of an.channels) {
+      const T = c.times, V = c.values, k = c.n, out = L[c.node]?.[c.path];
+      if (!out) continue;
+      let i = 0;
+      while (i + 1 < T.length && T[i + 1] <= t) i++;
+      const j = Math.min(i + 1, T.length - 1), sp = T[j] - T[i];
+      const f = c.step || sp <= 0 || t <= T[i] ? 0 : Math.min(1, (t - T[i]) / sp);
+      let dt = 0;
+      for (let q = 0; q < k; q++) dt += V[i * k + q] * V[j * k + q];
+      const sg = k == 4 && dt < 0 ? -1 : 1;
+      for (let q = 0; q < k; q++) out[q] = V[i * k + q] * (1 - f) + V[j * k + q] * f * sg;
+      if (k == 4) {
+        const l = Math.hypot(...out) || 1;
+        for (let q = 0; q < 4; q++) out[q] /= l;
+      }
+    }
+    const W = [];
+    const world = (i) => {
+      if (W[i]) return W[i];
+      const n = N[i], m = nodeMatrix(L[i]);
+      return (W[i] = n.parent >= 0 ? mulMat4(world(n.parent), m) : m);
+    };
+    return N.map((n, i) => n.invRest && mulMat4(world(i), n.invRest));
+  }
+
+  /** True when a sphere (center c in model space, radius r) is off screen for matrix m. */
+  _outside(m, c, r) {
+    const [x, y, z] = c;
+    const X = m[0] * x + m[4] * y + m[8] * z + m[12];
+    const Y = m[1] * x + m[5] * y + m[9] * z + m[13];
+    const Z = -(m[2] * x + m[6] * y + m[10] * z + m[14]);
+    r *= Math.max(Math.hypot(m[0], m[1], m[2]), Math.hypot(m[4], m[5], m[6]), Math.hypot(m[8], m[9], m[10]));
+    const tx = SCREEN_W / 2 / this.projScaleX, ty = SCREEN_H / 2 / this.projScaleY;
+    return Z + r < NEAR_Z || Z - r > FAR_Z ||
+      Math.abs(X) - Z * tx > r * Math.hypot(1, tx) || Math.abs(Y) - Z * ty > r * Math.hypot(1, ty);
+  }
+
   drawMesh(mesh, opts = {}) {
     if (!mesh || !mesh.parts) return;
-    this._buildModelMat(opts.pos, opts.rot, opts.scale);
-    const a = this.viewMat, b = this._modelMat, mv = this._mvp;
-    for (let c = 0; c < 4; c++) {
-      const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
-      mv[c * 4]     = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
-      mv[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
-      mv[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
-      mv[c * 4 + 3] = 0;
-    }
-    mv[15] = 1;
-
-    const lx = this.lightDir[0], ly = this.lightDir[1], lz = this.lightDir[2];
-    const llx = b[0] * lx + b[1] * ly + b[2] * lz;
-    const lly = b[4] * lx + b[5] * ly + b[6] * lz;
-    const llz = b[8] * lx + b[9] * ly + b[10] * lz;
-    const lLen = Math.hypot(llx, lly, llz) || 1;
-    const nlx = llx / lLen, nly = lly / lLen, nlz = llz / lLen;
+    const pose = this._nodePose(mesh, opts); // before _buildModelMat: it reuses _modelMat
+    const a = this.viewMat, model = this._buildModelMat(opts.pos, opts.rot, opts.scale), mv = this._mvp;
+    mulInto(mv, a, model);
+    // Skip the whole mesh when its bounds are off screen (posed parts may swing out: wider margin).
+    if (mesh.center && this._outside(mv, mesh.center, mesh.radius * (pose ? 2 : 1))) return;
 
     const unlit = Boolean(opts.unlit);
     const dither = opts.dither !== false;
     const wireframe = Boolean(opts.wireframe);
-    const doubleSided = Boolean(opts.doubleSided);
     const colorOverride = opts.color !== undefined && opts.color !== null ? opts.color & 63 : -1;
-    const hw = SCREEN_W * 0.5, hh = SCREEN_H * 0.5;
-    const pxScale = this.projScaleX, pyScale = this.projScaleY;
     const amb = this.ambient;
+    const pm = this._partMat, pmv = this._mvp2 || (this._mvp2 = new Float32Array(16));
 
     for (let pi = 0; pi < mesh.parts.length; pi++) {
       const part = mesh.parts[pi];
+      if (part.texPending) continue; // its picture is still loading
+      const P = pose && part.node !== undefined ? pose[part.node] : null;
+      const b = P ? mulInto(pm, model, P) : model;
+      const m = P ? mulInto(pmv, a, b) : mv;
+      if (part.center && mesh.parts.length > 1 && this._outside(m, part.center, part.radius)) continue;
+
+      const lx = this.lightDir[0], ly = this.lightDir[1], lz = this.lightDir[2];
+      const llx = b[0] * lx + b[1] * ly + b[2] * lz;
+      const lly = b[4] * lx + b[5] * ly + b[6] * lz;
+      const llz = b[8] * lx + b[9] * ly + b[10] * lz;
+      const lLen = Math.hypot(llx, lly, llz) || 1;
+      const nlx = llx / lLen, nly = lly / lLen, nlz = llz / lLen;
+
       const verts = part.verts, norms = part.norms, cols = part.cols, idx = part.idx;
-      const uvs = part.uvs, tex = part.tex;
+      const uvs = part.uvs, tex = part.tex, U = uvs || this._noUv;
+      const flat = unlit || part.glow;
+      const doubleSided = Boolean(opts.doubleSided) || Boolean(part.doubleSided);
+      this._rawTex = flat;
+      this._cover = part.cover ?? 16;
       const nVerts = (verts.length / 3) | 0;
       this._ensureCap(nVerts);
 
@@ -376,10 +454,10 @@ export class Renderer {
       for (let i = 0; i < nVerts; i++) {
         const p = i * 3;
         const x = verts[p], y = verts[p + 1], z = verts[p + 2];
-        vx[i] = mv[0] * x + mv[4] * y + mv[8]  * z + mv[12];
-        vy[i] = mv[1] * x + mv[5] * y + mv[9]  * z + mv[13];
-        vz[i] = -(mv[2] * x + mv[6] * y + mv[10] * z + mv[14]);
-        if (unlit) {
+        vx[i] = m[0] * x + m[4] * y + m[8]  * z + m[12];
+        vy[i] = m[1] * x + m[5] * y + m[9]  * z + m[13];
+        vz[i] = -(m[2] * x + m[6] * y + m[10] * z + m[14]);
+        if (flat) {
           vs[i] = 1.0;
         } else {
           const dot = norms[p] * nlx + norms[p + 1] * nly + norms[p + 2] * nlz;
@@ -394,30 +472,18 @@ export class Renderer {
         const baseCol = colorOverride >= 0 ? colorOverride : cols[i0];
 
         if (z0 >= NEAR_Z && z1 >= NEAR_Z && z2 >= NEAR_Z) {
-          const iz0 = 1 / z0, iz1 = 1 / z1, iz2 = 1 / z2;
-          const sx0 = hw + vx[i0] * iz0 * pxScale, sy0 = hh - vy[i0] * iz0 * pyScale;
-          const sx1 = hw + vx[i1] * iz1 * pxScale, sy1 = hh - vy[i1] * iz1 * pyScale;
-          const sx2 = hw + vx[i2] * iz2 * pxScale, sy2 = hh - vy[i2] * iz2 * pyScale;
-          const area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
-          if (!doubleSided && area >= 0) continue; // CCW front faces have area < 0 in Y-down screen space
-          if (Math.abs(area) < 0.05) continue;
-
-          const avgZ = (z0 + z1 + z2) / 3;
-          const shade = (vs[i0] + vs[i1] + vs[i2]) / 3;
-          const u0 = uvs ? uvs[i0 * 2] : 0, v0 = uvs ? uvs[i0 * 2 + 1] : 0;
-          const u1 = uvs ? uvs[i1 * 2] : 0, v1 = uvs ? uvs[i1 * 2 + 1] : 0;
-          const u2 = uvs ? uvs[i2 * 2] : 0, v2 = uvs ? uvs[i2 * 2 + 1] : 0;
-          this._shadeAndRaster(
-            sx0, sy0, iz0, u0, v0,
-            sx1, sy1, iz1, u1, v1,
-            sx2, sy2, iz2, u2, v2,
-            baseCol, shade, avgZ, dither, tex, wireframe
+          // fully in front of the near plane: no clipping
+          this._tri(
+            vx[i0], vy[i0], z0, vs[i0], U[i0 * 2], U[i0 * 2 + 1],
+            vx[i1], vy[i1], z1, vs[i1], U[i1 * 2], U[i1 * 2 + 1],
+            vx[i2], vy[i2], z2, vs[i2], U[i2 * 2], U[i2 * 2 + 1],
+            baseCol, dither, tex, wireframe, doubleSided
           );
-        } else {
-          this._emitClippedTri(vx, vy, vz, vs, i0, i1, i2, uvs, baseCol, dither, tex, wireframe, doubleSided);
-        }
+        } else this._emitClippedTri(vx, vy, vz, vs, i0, i1, i2, uvs, baseCol, dither, tex, wireframe, doubleSided);
       }
     }
+    this._rawTex = false;
+    this._cover = 16;
   }
 
   _projectPoint(p) {

@@ -340,7 +340,8 @@ async function main() {
     try { session?.ws?.close(); } catch {}
     try { chrome.kill("SIGKILL"); } catch {}
     srv.close();
-    fs.rmSync(tmpProfile, { recursive: true, force: true });
+    // Chrome may still be writing its profile for a moment after the kill
+    fs.rmSync(tmpProfile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }
 

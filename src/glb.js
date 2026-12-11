@@ -23,8 +23,8 @@ function toUint8(input) {
   throw new Error("Unsupported GLB input type");
 }
 
-function mulMat4(a, b) {
-  const o = new Float32Array(16);
+// column-major 4x4: out = a x b
+export function mulInto(o, a, b) {
   for (let c = 0; c < 4; c++) {
     const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
     o[c * 4]     = a[0] * b0 + a[4] * b1 + a[8] * b2  + a[12] * b3;
@@ -35,7 +35,9 @@ function mulMat4(a, b) {
   return o;
 }
 
-function nodeMatrix(node) {
+export const mulMat4 = (a, b) => mulInto(new Float32Array(16), a, b);
+
+export function nodeMatrix(node) {
   if (Array.isArray(node.matrix) && node.matrix.length === 16) {
     return Float32Array.from(node.matrix);
   }
@@ -109,36 +111,70 @@ function readAccessor(gltf, bin, accIdx) {
   return { data: out, count: acc.count, nComp };
 }
 
-function decodeTextureAsync(gltf, bin, imgIdx, part) {
-  if (typeof globalThis.createImageBitmap !== "function" || typeof document === "undefined") return;
-  const imgDef = gltf.images?.[imgIdx];
-  if (!imgDef) return;
-  let blob;
-  if (imgDef.bufferView !== undefined) {
-    const bv = gltf.bufferViews[imgDef.bufferView];
-    const slice = bin.subarray(bv.byteOffset || 0, (bv.byteOffset || 0) + bv.byteLength);
-    blob = new Blob([slice], { type: imgDef.mimeType || "image/png" });
-  } else {
-    return;
-  }
-  globalThis.createImageBitmap(blob).then((bmp) => {
-    const maxDim = 96;
-    const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-    const tw = Math.max(1, Math.round(bmp.width * scale));
-    const th = Math.max(1, Math.round(bmp.height * scale));
-    const c = document.createElement("canvas");
-    c.width = tw;
-    c.height = th;
-    const ctx = c.getContext("2d");
-    ctx.drawImage(bmp, 0, 0, tw, th);
-    bmp.close?.();
-    const px = ctx.getImageData(0, 0, tw, th).data;
-    const data = new Uint8Array(tw * th);
-    for (let i = 0; i < tw * th; i++) {
+// Longest side a texture keeps (bigger pictures are shrunk with nearest sampling, no blur).
+const MAX_TEX = 512;
+
+/**
+ * Decodes one GLB image to RGBA pixels (once per image; parts share it).
+ * `data[i] = 255` marks a see-through texel; `cover` (0..16 per texel) is set for BLEND pictures.
+ * Returns a Promise, or null when there is no browser image decoder (e.g. Node).
+ */
+function decodeImage(gltf, bin, imgIdx) {
+  const im = gltf.images?.[imgIdx], bv = gltf.bufferViews[im?.bufferView];
+  if (!globalThis.createImageBitmap || typeof document == "undefined" || !bv) return null;
+  const o = bv.byteOffset || 0;
+  return createImageBitmap(new Blob([bin.subarray(o, o + bv.byteLength)], { type: im.mimeType || "image/png" })).then((bmp) => {
+    const k = Math.min(1, MAX_TEX / Math.max(bmp.width, bmp.height));
+    const w = Math.round(bmp.width * k) || 1, h = Math.round(bmp.height * k) || 1;
+    const ctx = Object.assign(document.createElement("canvas"), { width: w, height: h }).getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(bmp, 0, 0, w, h);
+    return { w, h, px: ctx.getImageData(0, 0, w, h).data };
+  });
+}
+
+// RGBA pixels -> palette indices for one alpha mode
+function toPalette({ w, h, px }, mode, cut) {
+  const data = new Uint8Array(w * h);
+  let cover = null;
+  for (let i = 0; i < w * h; i++) {
+    const al = px[i * 4 + 3];
+    if (mode == "MASK" ? al < cut * 255 : mode == "BLEND" && al < 8) data[i] = 255;
+    else {
+      if (mode == "BLEND" && al < 248) (cover ||= new Uint8Array(w * h).fill(16))[i] = al >> 4;
       data[i] = nearestColor(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]);
     }
-    part.tex = { w: tw, h: th, data };
-  }).catch(() => {});
+  }
+  return { w, h, data, cover };
+}
+
+// Affine inverse of a node matrix (3x3 from normalMat3 = transpose of the inverse).
+function invertMat4(m) {
+  const n = normalMat3(m);
+  const o = new Float32Array([n[0], n[3], n[6], 0, n[1], n[4], n[7], 0, n[2], n[5], n[8], 0, 0, 0, 0, 1]);
+  for (let r = 0; r < 3; r++) o[12 + r] = -(o[r] * m[12] + o[4 + r] * m[13] + o[8 + r] * m[14]);
+  return o;
+}
+
+/** Reads glTF animations made of node translation / rotation / scale channels (no skins). */
+function readAnimations(gltf, bin) {
+  const out = [];
+  for (const a of gltf.animations || []) {
+    const channels = [];
+    let duration = 0;
+    for (const ch of a.channels || []) {
+      const { node, path } = ch.target || {}, sm = a.samplers?.[ch.sampler];
+      if (node == null || !sm || !/^(translation|rotation|scale)$/.test(path)) continue;
+      const times = readAccessor(gltf, bin, sm.input).data, n = path == "rotation" ? 4 : 3;
+      let values = readAccessor(gltf, bin, sm.output).data;
+      // CUBICSPLINE stores [in-tangent, value, out-tangent]: keep the values
+      if (sm.interpolation == "CUBICSPLINE") values = values.filter((_, i) => ((i / n) | 0) % 3 == 1);
+      duration = Math.max(duration, times[times.length - 1] || 0);
+      channels.push({ node, path, times, values, n, step: sm.interpolation == "STEP" });
+    }
+    if (channels.length) out.push({ name: a.name || "anim" + out.length, duration, channels });
+  }
+  return out;
 }
 
 function computeMeshBounds(parts) {
@@ -153,11 +189,12 @@ function computeMeshBounds(parts) {
       if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
     }
   }
-  if (minX > maxX) return { min: [0, 0, 0], max: [0, 0, 0], radius: 0 };
+  if (minX > maxX) return { min: [0, 0, 0], max: [0, 0, 0], center: [0, 0, 0], radius: 0 };
   const dx = (maxX - minX) * 0.5, dy = (maxY - minY) * 0.5, dz = (maxZ - minZ) * 0.5;
   return {
     min: [minX, minY, minZ],
     max: [maxX, maxY, maxZ],
+    center: [minX + dx, minY + dy, minZ + dz], // used for off-screen culling
     radius: Math.hypot(dx, dy, dz),
   };
 }
@@ -194,10 +231,17 @@ export function parseGlb(input) {
   const scene = gltf.scenes?.[gltf.scene ?? 0];
   const rootNodes = scene?.nodes || (gltf.nodes?.length ? [0] : []);
   const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  // Node tree kept for part animation: parts stay in rest-pose mesh space, and the renderer
+  // moves each part by (animated world) x (rest world)^-1 of its node.
+  // g: the glTF node (rest translation / rotation / scale or matrix)
+  const nodes = (gltf.nodes || []).map((g, i) => ({ name: g.name || "node" + i, parent: -1, g }));
+  const texJobs = new Map();
+  const pending = [];
 
-  function visitNode(nodeIdx, parentMat) {
+  function visitNode(nodeIdx, parentMat, parentIdx) {
     const node = gltf.nodes?.[nodeIdx];
     if (!node) return;
+    if (nodes[nodeIdx]) nodes[nodeIdx].parent = parentIdx;
     const world = mulMat4(parentMat, nodeMatrix(node));
     const nMat = normalMat3(world);
     if (node.mesh !== undefined) {
@@ -278,20 +322,48 @@ export function parseGlb(input) {
         if (prim.attributes.TEXCOORD_0 !== undefined) {
           uvs = readAccessor(gltf, bin, prim.attributes.TEXCOORD_0).data;
         }
-        const part = { verts, norms, cols, uvs, idx, tex: null };
+        const mode = mat?.alphaMode || "OPAQUE";
+        const ef = mat?.emissiveFactor || [0, 0, 0];
+        const part = {
+          verts, norms, cols, uvs, idx, tex: null,
+          node: nodeIdx,
+          glow: ef[0] + ef[1] + ef[2] > 0.05, // emissive: drawn at full brightness
+          doubleSided: Boolean(mat?.doubleSided),
+          // BLEND without a picture: see-through by screen-door dither (0..16 of 16 pixels)
+          cover: mode === "BLEND" ? Math.round(Math.max(0, Math.min(1, factor[3] ?? 1)) * 16) : 16,
+        };
         const texInfo = mat?.pbrMetallicRoughness?.baseColorTexture;
         if (texInfo && uvs) {
           const imgIdx = gltf.textures?.[texInfo.index]?.source;
-          if (imgIdx !== undefined) decodeTextureAsync(gltf, bin, imgIdx, part);
+          if (imgIdx !== undefined) {
+            // each picture is decoded once; each alpha mode is turned into palette colors once
+            const cut = mat?.alphaCutoff ?? 0.5, key = `${imgIdx}/${mode}/${cut}`;
+            if (!texJobs.has(imgIdx)) texJobs.set(imgIdx, decodeImage(gltf, bin, imgIdx));
+            if (!texJobs.has(key)) texJobs.set(key, texJobs.get(imgIdx)?.then((im) => toPalette(im, mode, cut)));
+            const job = texJobs.get(key);
+            if (job) {
+              part.texPending = true; // not drawn until its picture is ready (no white flash)
+              if (mode === "BLEND") part.cover = 16;
+              pending.push(job.then((t) => { part.tex = t; }, () => {}).finally(() => { part.texPending = false; }));
+            }
+          }
         }
+        Object.assign(part, computeMeshBounds([part])); // center / radius for culling
+        if (nodes[nodeIdx] && !nodes[nodeIdx].invRest) nodes[nodeIdx].invRest = invertMat4(world);
         parts.push(part);
       }
     }
-    for (const ch of node.children || []) visitNode(ch, world);
+    for (const ch of node.children || []) visitNode(ch, world, nodeIdx);
   }
 
-  for (const rIdx of rootNodes) visitNode(rIdx, identity);
-  return { parts, ...computeMeshBounds(parts) };
+  for (const rIdx of rootNodes) visitNode(rIdx, identity, -1);
+  return {
+    parts,
+    nodes,
+    anims: readAnimations(gltf, bin),
+    ready: Promise.all(pending).then(() => true),
+    ...computeMeshBounds(parts),
+  };
 }
 
 /* ---------- Procedural Retro Mesh Builders ---------- */

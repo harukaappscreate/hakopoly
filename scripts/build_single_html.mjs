@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import zlib from "node:zlib";
@@ -180,16 +180,24 @@ export function buildLicenseBanner() {
   return `<!--\n${text.replace(/--/g, "- -")}\n-->\n`;
 }
 
-function buildSampleHtml(title, sampleDir, engineJs, vpadJs) {
-  const assetsDir = path.join(ROOT, "samples", sampleDir, "assets");
+const escHtml = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+// gameDir: a folder with game.js and (optional) assets/*.glb
+export function buildGameHtml(rawTitle, gameDir, engineJs, vpadJs) {
+  const title = escHtml(rawTitle);
+  const assetsDir = path.join(gameDir, "assets");
   const assetsObj = {};
-  for (const fn of readdirSync(assetsDir).sort()) {
-    if (fn.endsWith(".glb")) {
-      assetsObj[fn] = readFileSync(path.join(assetsDir, fn)).toString("base64");
+  if (existsSync(assetsDir)) {
+    for (const fn of readdirSync(assetsDir).sort()) {
+      if (fn.toLowerCase().endsWith(".glb")) {
+        assetsObj[fn] = readFileSync(path.join(assetsDir, fn)).toString("base64");
+      }
     }
   }
-  const gameJs = minifyJs(readFileSync(path.join(ROOT, "samples", sampleDir, "game.js"), "utf8"));
-  new vm.Script(gameJs, { filename: `${sampleDir}/game.js` });
+  const gameFile = path.join(gameDir, "game.js");
+  if (!existsSync(gameFile)) throw new Error(`game.js not found in ${gameDir}`);
+  const gameJs = minifyJs(readFileSync(gameFile, "utf8"));
+  new vm.Script(gameJs, { filename: gameFile });
 
   // Escape closing script sequences cleanly if any appear
   const safeJson = JSON.stringify(assetsObj).replace(/<\/script>/gi, "<\\/script>");
@@ -235,7 +243,7 @@ html,body{margin:0;padding:0;height:100%;background:#090b12;color:#e5ebf5;font-f
 `;
 }
 
-export function buildAll() {
+function buildEngineChecked() {
   const engineJs = buildEngineBundle();
   const vpadJs = buildVpadBundle();
   const engineBytes = Buffer.byteLength(engineJs, "utf8");
@@ -245,6 +253,27 @@ export function buildAll() {
   if (engineBytes > MAX_ENGINE_BYTES) {
     throw new Error(`Engine size ${engineBytes} B exceeds 64 KB (${MAX_ENGINE_BYTES} B) limit!`);
   }
+  return { engineJs, vpadJs, engineBytes, engineGz, vpadBytes };
+}
+
+function writeHtml(outPath, html) {
+  writeFileSync(outPath, html, "utf8");
+  const htmlBytes = Buffer.byteLength(html, "utf8");
+  const htmlGz = zlib.gzipSync(html).length;
+  console.log(`Built ${outPath}: ${htmlBytes} B (${(htmlBytes / 1024).toFixed(2)} KB), gzip ${htmlGz} B`);
+  return { htmlBytes, htmlGz };
+}
+
+/** Builds one game folder into one HTML file (default: <folder>/<folder name>.html). */
+export function buildGame(gameDir, title, outPath) {
+  const dir = path.resolve(gameDir);
+  const { engineJs, vpadJs } = buildEngineChecked();
+  const out = path.resolve(outPath || path.join(dir, `${path.basename(dir)}.html`));
+  return { out, ...writeHtml(out, buildGameHtml(title || path.basename(dir), dir, engineJs, vpadJs)) };
+}
+
+export function buildAll() {
+  const { engineJs, vpadJs, engineBytes, engineGz, vpadBytes } = buildEngineChecked();
 
   const samples = [
     ["STAR DRIFT", "star_drift", "dist/star_drift.html"],
@@ -253,18 +282,27 @@ export function buildAll() {
 
   const report = { engineBytes, engineGz, vpadBytes, htmls: {} };
   for (const [title, dir, outRel] of samples) {
-    const html = buildSampleHtml(title, dir, engineJs, vpadJs);
-    const outPath = path.join(ROOT, outRel);
-    writeFileSync(outPath, html, "utf8");
-    const htmlBytes = Buffer.byteLength(html, "utf8");
-    const htmlGz = zlib.gzipSync(html).length;
-    report.htmls[outRel] = { htmlBytes, htmlGz };
-    console.log(`Built ${outRel}: ${htmlBytes} B (${(htmlBytes / 1024).toFixed(2)} KB), gzip ${htmlGz} B`);
+    const html = buildGameHtml(title, path.join(ROOT, "samples", dir), engineJs, vpadJs);
+    report.htmls[outRel] = writeHtml(path.join(ROOT, outRel), html);
   }
   return report;
 }
 
+// Usage:
+//   node scripts/build_single_html.mjs                       -> rebuild the two samples into dist/
+//   node scripts/build_single_html.mjs <game folder> [--title "MY GAME"] [--out my_game.html]
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMain) {
-  buildAll();
+  const args = process.argv.slice(2);
+  const opt = (k) => {
+    const i = args.indexOf(k);
+    if (i < 0) return undefined;
+    const v = args[i + 1];
+    args.splice(i, 2);
+    return v;
+  };
+  const title = opt("--title");
+  const out = opt("--out");
+  if (args.length) buildGame(args[0], title, out);
+  else buildAll();
 }
