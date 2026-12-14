@@ -163,6 +163,7 @@ node verify/verify_chrome.cjs
 - フォントは [haruka-apps-font](https://github.com/harukaappscreate/haruka-apps-font)、タッチパッドは [web-game-vpad](https://github.com/harukaappscreate/web-game-vpad) の `vpad-pyxel-dpad.js` をそのまま入れています（どちらも MIT、同じ作者）。
 - サンプルのゲーム 2 本と、その 3D モデル・曲は、このエンジンのために作ったオリジナルです。
 - Pyxel の公式のエンジンではありません。
+- 無保証です。自己責任でお使いください。
 
 ---
 
@@ -181,4 +182,4 @@ hakopoly is a tiny retro 3D game engine for the browser. You write games in Java
 
 Pyxel 3.0 has its own official retro 3D engine, Pyxel Cube (Python). If you write Python, use Pyxel Cube. hakopoly is a separate small engine for JavaScript and single-file HTML games. It does not use Pyxel Cube's code; only the sound code is a JavaScript port of Pyxel 3.0.5.
 
-License: MIT (Copyright (c) 2026 haruka_apps). The sound code is ported from Pyxel 3.0.5 (MIT, Takashi Kitao; see `THIRD_PARTY_NOTICES.md`). The font and touch gamepad come from haruka-apps-font and web-game-vpad (MIT, same author). This is not an official Pyxel engine.
+License: MIT (Copyright (c) 2026 haruka_apps). The sound code is ported from Pyxel 3.0.5 (MIT, Takashi Kitao; see `THIRD_PARTY_NOTICES.md`). The font and touch gamepad come from haruka-apps-font and web-game-vpad (MIT, same author). This is not an official Pyxel engine. No warranty; use it at your own risk.
